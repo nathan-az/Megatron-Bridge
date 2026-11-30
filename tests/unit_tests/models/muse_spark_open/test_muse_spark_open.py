@@ -189,6 +189,22 @@ def test_model_advertises_its_own_context_parallel_slicing(cp_size, expected):
     assert model.model_slices_context_parallel_inputs is expected
 
 
+@pytest.mark.parametrize(
+    "fused_rope,match", [(True, "use_flashinfer_fused_rope"), (False, "input_ids or inputs_embeds")]
+)
+def test_dynamic_batching_rejects_only_fused_rope(fused_rope, match):
+    model = object.__new__(MuseSparkModel)
+    nn.Module.__init__(model)
+    model.model_config = SimpleNamespace(hf_model_text_only=True)
+    model.pre_process = True
+    inference_context = Mock(use_flashinfer_fused_rope=fused_rope)
+    inference_context.is_dynamic_batching.return_value = True
+
+    # Without fused RoPE the guard passes and forward fails later, on the missing inputs.
+    with pytest.raises(ValueError, match=match):
+        model.forward(input_ids=None, position_ids=None, attention_mask=None, inference_context=inference_context)
+
+
 def test_input_scaling_is_inside_normalization():
     config = SimpleNamespace(params_dtype=torch.float64)
     norm = InputScaledRMSNorm(2, eps=1e-8, config=config, sequence_parallel=True)
