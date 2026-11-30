@@ -181,10 +181,13 @@ class MuseSparkModel(HybridModel):
         ):
             raise ValueError("The text-only Muse Spark Open model does not accept perception inputs.")
         inference_context = kwargs.get("inference_context") or kwargs.get("inference_params")
-        if inference_context is not None and inference_context.is_dynamic_batching():
-            raise ValueError(
-                "Muse Spark Open dynamic batching requires validation of the attention scale and output norm."
-            )
+        if (
+            inference_context is not None
+            and inference_context.is_dynamic_batching()
+            and getattr(inference_context, "use_flashinfer_fused_rope", False)
+        ):
+            # HybridModel supplies no rotary cos/sin, so the fused path would skip RoPE entirely.
+            raise ValueError("Muse Spark Open dynamic batching requires use_flashinfer_fused_rope=False.")
         decoder_input = None
         if self.pre_process:
             if inputs_embeds is None:
