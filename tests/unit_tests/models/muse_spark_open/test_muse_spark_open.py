@@ -180,6 +180,15 @@ def test_mappings_separate_attention_and_moe_positions(hf_config):
     assert registry.megatron_to_hf_lookup("decoder.layers.2.mlp.router.weight") is None
 
 
+@pytest.mark.parametrize("cp_size,expected", [(1, False), (2, True), (8, True)])
+def test_model_advertises_its_own_context_parallel_slicing(cp_size, expected):
+    model = object.__new__(MuseSparkModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(context_parallel_size=cp_size)
+
+    assert model.model_slices_context_parallel_inputs is expected
+
+
 def test_input_scaling_is_inside_normalization():
     config = SimpleNamespace(params_dtype=torch.float64)
     norm = InputScaledRMSNorm(2, eps=1e-8, config=config, sequence_parallel=True)

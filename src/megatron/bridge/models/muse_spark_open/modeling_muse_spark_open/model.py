@@ -39,6 +39,16 @@ from megatron.bridge.utils.common_utils import (
 class MuseSparkModel(HybridModel):
     """Place HF perception towers on the embedding stage of an MCore HybridModel."""
 
+    @property
+    def model_slices_context_parallel_inputs(self) -> bool:
+        """Whether callers must pass full THD inputs because ``forward`` slices them for CP.
+
+        ``forward`` CP-slices the embedded sequence itself. Pre-sharded inputs
+        would be sliced twice. Without CP the slice is the identity, so callers
+        may keep their CP-free input path (e.g. HybridEP input prepadding).
+        """
+        return self.config.context_parallel_size > 1
+
     def __init__(
         self,
         config: MuseSparkModelConfig,
