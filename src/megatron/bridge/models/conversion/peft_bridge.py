@@ -300,6 +300,17 @@ class MegatronPeftBridge:
         discovered = {token for name in names for token in required if token in name}
         return discovered == required
 
+    def _is_fused_qkv_gate(self, hf_weight_names: Iterable[str]) -> bool:
+        """Check whether the HF names are a gated QKV weight exported as separate Q/K/V/gate tensors."""
+
+        names = list(hf_weight_names)
+        if len(names) != 4:
+            return False
+
+        required = {"q_proj", "k_proj", "v_proj", "gate_proj"}
+        discovered = {token for name in names for token in required if token in name}
+        return discovered == required
+
     def _is_gdn_in_proj_split(self, hf_weight_names: Iterable[str]) -> bool:
         """Check whether the provided HF names correspond to split GDN in_proj weights."""
 
@@ -346,6 +357,8 @@ class MegatronPeftBridge:
             return "k_proj"
         if "v_proj" in hf_name:
             return "v_proj"
+        if "gate_proj" in hf_name:
+            return "gate_proj"
         return None
 
     def _infer_gdn_in_proj_projection_from_name(self, hf_name: str) -> Optional[str]:
@@ -423,6 +436,32 @@ class MegatronPeftBridge:
             feature_dim = linear_out_weight.shape[-1] if linear_out_weight.ndim == 2 else None
             q_out, k_out, v_out = split_qkv_weights(config, linear_out_weight, feature_dim=feature_dim)
         return {"q_proj": q_out, "k_proj": k_out, "v_proj": v_out}
+
+    def _split_qkv_gate_linear_out_weight(
+        self,
+        megatron_model: Union[MegatronModel, List[MegatronModel]],
+        linear_out_weight: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Split a gated-QKV LoRA linear_out tensor for HF Q/K/V/gate tensors.
+
+        With ``attention_output_gate`` the Q split holds per-head ``[query | gate]``
+        rows; HF models that export the gate as its own tensor need them apart.
+        """
+
+        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
+        config = model.config
+        if not getattr(config, "attention_output_gate", False):
+            raise ValueError("Separate Q/K/V/gate HF weights require attention_output_gate=True.")
+        qkv_weights = self._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+        query_with_gate = qkv_weights["q_proj"]
+        rank = query_with_gate.shape[-1]
+        head_dim = config.kv_channels or config.hidden_size // config.num_attention_heads
+        query, gate = query_with_gate.reshape(-1, 2 * head_dim, rank).split(head_dim, dim=1)
+        return {
+            **qkv_weights,
+            "q_proj": query.reshape(-1, rank),
+            "gate_proj": gate.reshape(-1, rank),
+        }
 
     def _split_gdn_in_proj_linear_out_weight(
         self,
@@ -1342,8 +1381,12 @@ class MegatronPeftBridge:
         base weight name (e.g. `...q_proj.weight` or `...gate_proj.weight`).
         """
 
-        if self._is_fused_qkv(base_hf_weight_names):
-            qkv_linear_out_weights = self._split_qkv_linear_out_weight(megatron_model, linear_out_tensor)
+        if self._is_fused_qkv(base_hf_weight_names) or self._is_fused_qkv_gate(base_hf_weight_names):
+            qkv_linear_out_weights = (
+                self._split_qkv_gate_linear_out_weight(megatron_model, linear_out_tensor)
+                if self._is_fused_qkv_gate(base_hf_weight_names)
+                else self._split_qkv_linear_out_weight(megatron_model, linear_out_tensor)
+            )
             per_base: Dict[str, torch.Tensor] = {}
             for base_name in base_hf_weight_names:
                 projection_key = self._infer_qkv_projection_from_name(base_name)
@@ -1454,10 +1497,14 @@ class MegatronPeftBridge:
             return converted_weights_dict
         linear_out_weight_shape_view = linear_out_weight[0] if linear_out_weight.ndim > 2 else linear_out_weight
         is_fused_fc1 = self._is_fused_fc1_gate_up(weight_names, linear_out_weight_shape_view, base_weight_shape)
+        is_fused_qkv_gate = self._is_fused_qkv_gate(weight_names) and not is_expert
         is_fused_qkv = self._is_fused_qkv(weight_names) and not is_expert
-        qkv_linear_out_weights = (
-            self._split_qkv_linear_out_weight(megatron_model, linear_out_weight) if is_fused_qkv else None
-        )
+        if is_fused_qkv_gate:
+            qkv_linear_out_weights = self._split_qkv_gate_linear_out_weight(megatron_model, linear_out_weight)
+        elif is_fused_qkv:
+            qkv_linear_out_weights = self._split_qkv_linear_out_weight(megatron_model, linear_out_weight)
+        else:
+            qkv_linear_out_weights = None
         fc1_gate_weight = fc1_up_weight = None
         if is_fused_fc1 and not is_expert:
             fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
@@ -1495,7 +1542,7 @@ class MegatronPeftBridge:
                     current_linear_out_weight = fc1_up_weight
                 else:
                     raise ValueError(f"Unknown weight name: {hf_name}")
-            elif is_fused_qkv and qkv_linear_out_weights is not None:
+            elif qkv_linear_out_weights is not None:
                 projection_key = self._infer_qkv_projection_from_name(hf_name)
                 if projection_key is None:
                     raise ValueError(f"Unknown weight name: {hf_name}")

@@ -469,6 +469,62 @@ def test_merge_lora_adapter_weights_qkv_split(monkeypatch):
     torch.testing.assert_close(updated["v_proj.weight"], v_weight)
 
 
+def test_merge_lora_adapter_weights_qkv_gate_split():
+    """A gated QKV exported as separate Q/K/V/gate HF tensors merges each slice of the delta."""
+    bridge = DummyBridge()
+    config = SimpleNamespace(
+        num_attention_heads=2,
+        num_query_groups=1,
+        kv_channels=2,
+        hidden_size=4,
+        attention_output_gate=True,
+        num_moe_experts=0,
+        kda_two_stage_gates=False,
+    )
+    megatron_model = [SimpleNamespace(config=config)]
+    names = (
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.k_proj.weight",
+        "model.layers.0.self_attn.v_proj.weight",
+        "model.layers.0.self_attn.gate_proj.weight",
+    )
+    q_weight = torch.arange(16.0).reshape(4, 4)
+    gate_weight = -torch.arange(16.0).reshape(4, 4)
+    k_weight = torch.ones(2, 4)
+    v_weight = torch.full((2, 4), 2.0)
+    # Megatron's gated layout keeps each head's query rows next to its gate rows.
+    query_with_gate = torch.cat((q_weight.view(2, 2, 4), gate_weight.view(2, 2, 4)), dim=1).reshape(-1, 4)
+    linear_out = merge_qkv_weights(config, query_with_gate, k_weight, v_weight)
+    converted = {
+        names[0]: torch.zeros(4, 4),
+        names[1]: torch.zeros(2, 4),
+        names[2]: torch.zeros(2, 4),
+        names[3]: torch.zeros(4, 4),
+    }
+
+    adapter_weight = AdapterWeight(
+        global_base_prefix="decoder.layers.0.self_attention.linear_qkv",
+        adapter_key=None,
+        alpha=4,
+        dim=4,
+        linear_in_weight=MegatronWeightTuple("in", torch.eye(4), vp_stage=0),
+        linear_out_weight=MegatronWeightTuple("out", linear_out, vp_stage=0),
+    )
+
+    updated = bridge._merge_lora_adapter_weights(megatron_model, converted, [adapter_weight])
+    torch.testing.assert_close(updated[names[0]], q_weight)
+    torch.testing.assert_close(updated[names[1]], k_weight)
+    torch.testing.assert_close(updated[names[2]], v_weight)
+    torch.testing.assert_close(updated[names[3]], gate_weight)
+
+    slices = bridge._get_fused_adapter_linear_out_slices(megatron_model, list(names), linear_out)
+    torch.testing.assert_close(slices[names[3]], gate_weight)
+
+    config.attention_output_gate = False
+    with pytest.raises(ValueError, match="attention_output_gate"):
+        bridge._split_qkv_gate_linear_out_weight(megatron_model, linear_out)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("trailing_shape", [(), (4,)])
